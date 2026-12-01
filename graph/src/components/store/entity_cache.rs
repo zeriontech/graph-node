@@ -154,7 +154,7 @@ pub struct EntityCache {
     pub seq_gen: SeqGenerator,
 
     /// Entity type names whose entries are dropped from `current` by
-    /// `as_modifications` and from the merged cache by `extend`.
+    /// `as_modifications` at the end of the block.
     entity_cache_exclude: Cow<'static, [String]>,
 
     /// Keys of excluded types that entered `current` during this block.
@@ -522,10 +522,16 @@ impl EntityCache {
         assert!(!other.in_handler);
         debug_assert_eq!(self.entity_cache_exclude, other.entity_cache_exclude);
 
-        // Excluded keys are dropped before the merge because `LfuCache::extend` does not count merged weight.
+        // Excluded keys move with a counted `insert`, because `LfuCache::extend` does not count
+        // merged weight, and stay recorded so that `as_modifications` drops them.
         let mut other_current = other.current;
-        for key in &other.excluded_keys {
-            other_current.remove(key);
+        for key in other.excluded_keys {
+            if let Some(value) = other_current.remove(&key) {
+                if !self.current.contains_key(&key) {
+                    self.current.insert(key.clone(), value);
+                }
+                self.excluded_keys.push(key);
+            }
         }
         self.current.extend(other_current);
         for (key, op) in other.updates {

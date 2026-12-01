@@ -515,11 +515,17 @@ const ACCOUNT_GQL: &str = "
         balance: Int!
         account: Account!
     }
+
+    type Receipt @entity(immutable: true) {
+        id: ID!
+        amount: Int!
+    }
 ";
 
 const ACCOUNT: &str = "Account";
 const WALLET: &str = "Wallet";
 const PURSE: &str = "Purse";
+const RECEIPT: &str = "Receipt";
 
 lazy_static! {
     static ref LOAD_RELATED_ID_STRING: String = String::from("loadrelatedsubgraph");
@@ -538,6 +544,7 @@ lazy_static! {
     static ref WALLET_TYPE: EntityType = LOAD_RELATED_SUBGRAPH.entity_type(WALLET).unwrap();
     static ref ACCOUNT_TYPE: EntityType = LOAD_RELATED_SUBGRAPH.entity_type(ACCOUNT).unwrap();
     static ref PURSE_TYPE: EntityType = LOAD_RELATED_SUBGRAPH.entity_type(PURSE).unwrap();
+    static ref RECEIPT_TYPE: EntityType = LOAD_RELATED_SUBGRAPH.entity_type(RECEIPT).unwrap();
 }
 
 fn run_store_test<R, F>(test: F)
@@ -621,6 +628,11 @@ async fn insert_test_data(store: Arc<DieselSubgraphStore>) -> DeploymentLocator 
     let wallet_entity_4 = create_wallet_operation("4", &id_two, 32_i32, 4);
     // 1 account 0 wallets
     let test_entity_3 = create_account_entity("3", "Shaqueeena", "queensha@email.com", 28_i32, 3);
+    // 1 immutable receipt
+    let receipt_1 = EntityOperation::Set {
+        key: RECEIPT_TYPE.parse_key("1").unwrap(),
+        data: entity! { LOAD_RELATED_SUBGRAPH => id: "1", amount: 7_i32, vid: 1_i64 },
+    };
     transact_entity_operations(
         &store,
         &deployment,
@@ -633,6 +645,7 @@ async fn insert_test_data(store: Arc<DieselSubgraphStore>) -> DeploymentLocator 
             wallet_entity_2,
             wallet_entity_3,
             wallet_entity_4,
+            receipt_1,
         ],
     )
     .await
@@ -1197,5 +1210,55 @@ fn entity_cache_exclude_rereads_store_next_block() {
         let block2 = next.get(&key, GetScope::Store).await.unwrap();
         let expected = create_wallet_entity("1", &account1, 79, 11);
         assert_eq!(block2.as_deref(), Some(&expected));
+    });
+}
+
+/// The `ipfs.map` pattern: a second cache reads an existing entity of a
+/// listed immutable type and saves it unchanged, then `extend` merges it
+/// into the block's cache. Stock emits no modification for that, because the
+/// read is merged too.
+async fn resave_immutable_through_extend(
+    writable: Arc<dyn WritableStore>,
+    exclude: Vec<String>,
+) -> ModificationsAndCache {
+    let seq_gen = SeqGenerator::new(1);
+    let mut state = BlockState::new(writable.clone(), LfuCache::new(), seq_gen.cheap_clone());
+    state.entity_cache.set_entity_cache_exclude(exclude.clone());
+
+    let mut other = BlockState::new(writable, LfuCache::new(), seq_gen);
+    other.entity_cache.set_entity_cache_exclude(exclude);
+    let receipt1 = RECEIPT_TYPE.parse_key("1").unwrap();
+    let stored = other
+        .entity_cache
+        .get(&receipt1, GetScope::Store)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut unchanged = stored.as_ref().clone();
+    unchanged.remove("vid");
+    other
+        .entity_cache
+        .set(receipt1, unchanged, None)
+        .await
+        .unwrap();
+    state.extend(other);
+
+    state
+        .entity_cache
+        .as_modifications(1, &STOPWATCH)
+        .await
+        .unwrap()
+}
+
+#[test]
+fn entity_cache_exclude_extend_resave_immutable() {
+    run_store_test(|_cache, _store, _deployment, writable| async move {
+        // No stock run to compare against here: with an empty list, the
+        // uncounted weight that `LfuCache`'s `Extend` merges underflows on
+        // the `remove` in `as_modifications` in a debug build.
+        let excluded = resave_immutable_through_extend(writable, vec![RECEIPT.to_string()]).await;
+        assert_eq!(excluded.modifications, Vec::new());
+        assert!(cached_keys(&excluded).is_empty());
+        assert_eq!(excluded.evict_stats.new_weight, 0);
     });
 }
