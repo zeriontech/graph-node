@@ -2257,19 +2257,45 @@ impl ChainHeadPtrCache {
         Duration::from_millis(ttl_ms)
     }
 
-    /// Cache a new value, updating block time estimate if value changed.
-    /// Does nothing if cache is disabled.
+    /// Cache a value read from the database, updating the block time
+    /// estimate if it changed. Does nothing if the cache is disabled.
+    ///
+    /// A lookup that started before a head update can finish after it. Its
+    /// result must not replace the newer head that `set_new_head` cached, so
+    /// a lookup never moves a still-valid entry to a lower block number. A
+    /// rewind still takes effect once the entry expires.
     fn set(&self, new_value: BlockPtr) {
+        self.store(new_value, false);
+    }
+
+    /// Cache the head this process just wrote with
+    /// `attempt_chain_head_update`. It always replaces the cached value.
+    fn set_new_head(&self, new_value: BlockPtr) {
+        self.store(new_value, true);
+    }
+
+    fn store(&self, new_value: BlockPtr, is_head_update: bool) {
         if ENV_VARS.store.disable_chain_head_ptr_cache {
             return;
         }
         let now = Instant::now();
 
         // Check if block changed
-        let old_value = {
+        let (old_value, old_valid) = {
             let guard = self.entry.read();
-            guard.as_ref().map(|(v, _)| v.clone())
+            match guard.as_ref() {
+                Some((v, expires)) => (Some(v.clone()), now < *expires),
+                None => (None, false),
+            }
         };
+
+        if !is_head_update
+            && old_valid
+            && let Some(old_ptr) = old_value.as_ref()
+            && new_value.number < old_ptr.number
+        {
+            return;
+        }
 
         // Only update estimate if we have a previous value and block number advanced
         // (skip reorgs where new block number <= old)
@@ -2318,6 +2344,14 @@ impl ChainHeadPtrCache {
     #[cfg(debug_assertions)]
     fn clear(&self) {
         *self.entry.write() = None;
+    }
+
+    /// Put `value` in the cache for `ttl`, bypassing the adaptive TTL. Lets
+    /// tests reproduce a cache entry that is still valid when the head moves,
+    /// which on a slow chain is the normal case (2 s TTL on 12 s blocks).
+    #[cfg(debug_assertions)]
+    fn set_with_ttl_for_tests(&self, value: BlockPtr, ttl: Duration) {
+        *self.entry.write() = Some((value, Instant::now() + ttl));
     }
 }
 
@@ -2694,20 +2728,39 @@ impl ChainStore {
 
         let hash = ptr.hash_hex();
         let number = ptr.number as i64;
-        conn.transaction::<(Option<B256>, Option<(String, i64)>), StoreError, _>(|conn| {
-            async move {
-                update(n::table.filter(n::name.eq(&self.chain)))
-                    .set((
-                        n::head_block_hash.eq(&hash),
-                        n::head_block_number.eq(number),
-                    ))
-                    .execute(conn)
-                    .await?;
-                Ok((None, Some((hash, number))))
-            }
-            .scope_boxed()
-        })
-        .await
+        let res = conn
+            .transaction::<(Option<B256>, Option<(String, i64)>), StoreError, _>(|conn| {
+                async move {
+                    update(n::table.filter(n::name.eq(&self.chain)))
+                        .set((
+                            n::head_block_hash.eq(&hash),
+                            n::head_block_number.eq(number),
+                        ))
+                        .execute(conn)
+                        .await?;
+                    Ok((None, Some((hash, number))))
+                }
+                .scope_boxed()
+            })
+            .await?;
+
+        // Refresh the chain head pointer cache before the caller sends the
+        // chain head update notification. Block streams in this process wake
+        // on that notification and read `chain_head_ptr()`; without this they
+        // would get the previous head from a cache entry that is still valid,
+        // decide there is nothing to do, and sleep until the next block. On a
+        // chain with 12 s blocks (2 s cache TTL) that delays every block by a
+        // whole block time.
+        self.chain_head_ptr_cache.set_new_head(ptr.clone());
+
+        Ok(res)
+    }
+
+    /// Helper for tests: put `ptr` in the chain head pointer cache for `ttl`,
+    /// as a read just before a head update would on a slow chain
+    #[cfg(debug_assertions)]
+    pub fn set_chain_head_ptr_cache_for_tests(&self, ptr: BlockPtr, ttl: Duration) {
+        self.chain_head_ptr_cache.set_with_ttl_for_tests(ptr, ttl);
     }
 
     /// Helper for tests that need to directly modify the tables for the
@@ -3790,4 +3843,64 @@ fn contract_call_id(call: &call::Request, block: &BlockPtr) -> [u8; 32] {
     hash.update(call.address.as_ref());
     hash.update(block.hash_slice());
     *hash.finalize().as_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use graph::prelude::alloy::primitives::B256;
+
+    fn ptr(number: u8) -> BlockPtr {
+        (B256::repeat_byte(number), number as i64).into()
+    }
+
+    fn cache() -> ChainHeadPtrCache {
+        let metrics = Arc::new(ChainStoreMetrics::new(Arc::new(MetricsRegistry::mock())));
+        ChainHeadPtrCache::new(metrics, "mainnet".to_string())
+    }
+
+    const LONG: Duration = Duration::from_secs(600);
+
+    #[test]
+    fn new_head_replaces_valid_entry() {
+        let cache = cache();
+        cache.set_with_ttl_for_tests(ptr(1), LONG);
+        cache.set_new_head(ptr(2));
+        assert_eq!(Some(ptr(2)), cache.get());
+    }
+
+    #[test]
+    fn new_head_can_move_valid_entry_back() {
+        // A head update is authoritative, e.g. after a reorg to a shorter chain
+        let cache = cache();
+        cache.set_with_ttl_for_tests(ptr(2), LONG);
+        cache.set_new_head(ptr(1));
+        assert_eq!(Some(ptr(1)), cache.get());
+    }
+
+    #[test]
+    fn lookup_does_not_move_valid_entry_back() {
+        // A lookup that read block 1 before the head update finishes after
+        // the update cached block 2
+        let cache = cache();
+        cache.set_with_ttl_for_tests(ptr(2), LONG);
+        cache.set(ptr(1));
+        assert_eq!(Some(ptr(2)), cache.get());
+    }
+
+    #[test]
+    fn lookup_replaces_expired_entry() {
+        let cache = cache();
+        cache.set_with_ttl_for_tests(ptr(2), Duration::ZERO);
+        cache.set(ptr(1));
+        assert_eq!(Some(ptr(1)), cache.get());
+    }
+
+    #[test]
+    fn lookup_moves_entry_forward() {
+        let cache = cache();
+        cache.set_with_ttl_for_tests(ptr(1), LONG);
+        cache.set(ptr(2));
+        assert_eq!(Some(ptr(2)), cache.get());
+    }
 }
