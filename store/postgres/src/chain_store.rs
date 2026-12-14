@@ -2261,9 +2261,9 @@ impl ChainHeadPtrCache {
     /// estimate if it changed. Does nothing if the cache is disabled.
     ///
     /// A lookup that started before a head update can finish after it. Its
-    /// result must not replace the newer head that `set_new_head` cached, so
-    /// a lookup never moves a still-valid entry to a lower block number. A
-    /// rewind still takes effect once the entry expires.
+    /// result must not replace the head that `set_new_head` cached, so a
+    /// lookup never replaces a still-valid entry at the same or a higher
+    /// block number. A rewind still takes effect once the entry expires.
     fn set(&self, new_value: BlockPtr) {
         self.store(new_value, false);
     }
@@ -2278,21 +2278,20 @@ impl ChainHeadPtrCache {
         if ENV_VARS.store.disable_chain_head_ptr_cache {
             return;
         }
+        // Hold the write lock from the check to the store, so a lookup and a
+        // head update that both saw the same old entry cannot interleave.
+        let mut entry = self.entry.write();
         let now = Instant::now();
 
-        // Check if block changed
-        let (old_value, old_valid) = {
-            let guard = self.entry.read();
-            match guard.as_ref() {
-                Some((v, expires)) => (Some(v.clone()), now < *expires),
-                None => (None, false),
-            }
+        let (old_value, old_valid) = match entry.as_ref() {
+            Some((v, expires)) => (Some(v.clone()), now < *expires),
+            None => (None, false),
         };
 
         if !is_head_update
             && old_valid
             && let Some(old_ptr) = old_value.as_ref()
-            && new_value.number < old_ptr.number
+            && new_value.number <= old_ptr.number
         {
             return;
         }
@@ -2337,7 +2336,7 @@ impl ChainHeadPtrCache {
 
         // Compute TTL and store with expiry
         let ttl = self.current_ttl();
-        *self.entry.write() = Some((new_value, now + ttl));
+        *entry = Some((new_value, now + ttl));
     }
 
     /// Clear the cached value. Used in tests when chain is reset.
@@ -3886,6 +3885,26 @@ mod tests {
         cache.set_with_ttl_for_tests(ptr(2), LONG);
         cache.set(ptr(1));
         assert_eq!(Some(ptr(2)), cache.get());
+    }
+
+    #[test]
+    fn lookup_does_not_replace_valid_entry_at_same_height() {
+        // A head update cached a new hash at height 2 (a reorg); a lookup
+        // that read the old hash at height 2 must not bring it back
+        let cache = cache();
+        let new_hash: BlockPtr = (B256::repeat_byte(0xaa), 2i64).into();
+        cache.set_with_ttl_for_tests(new_hash.clone(), LONG);
+        cache.set(ptr(2));
+        assert_eq!(Some(new_hash), cache.get());
+    }
+
+    #[test]
+    fn new_head_replaces_valid_entry_at_same_height() {
+        let cache = cache();
+        let new_hash: BlockPtr = (B256::repeat_byte(0xaa), 2i64).into();
+        cache.set_with_ttl_for_tests(ptr(2), LONG);
+        cache.set_new_head(new_hash.clone());
+        assert_eq!(Some(new_hash), cache.get());
     }
 
     #[test]
