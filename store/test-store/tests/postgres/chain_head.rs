@@ -166,6 +166,50 @@ fn genesis_plus_two() {
     );
 }
 
+/// A chain head update must refresh the chain head pointer cache, so that a
+/// block stream woken by the update notification reads the new head even
+/// while an earlier cache entry is still valid. Before the fix the cached old
+/// head was returned until its TTL ran out, and streams slept for a block.
+#[test]
+fn chain_head_update_refreshes_head_ptr_cache() {
+    run_test_async(
+        vec![&*GENESIS_BLOCK, &*BLOCK_ONE],
+        |store, _, _| async move {
+            store
+                .clone()
+                .attempt_chain_head_update(ANCESTOR_COUNT)
+                .await
+                .expect("attempt_chain_head_update failed");
+            assert_eq!(
+                Some(BLOCK_ONE.block_ptr()),
+                store.clone().chain_head_ptr().await.unwrap()
+            );
+
+            // What the ingestor's poll leaves behind on a slow chain: the
+            // current head, cached well past the next head update.
+            store.set_chain_head_ptr_cache_for_tests(
+                BLOCK_ONE.block_ptr(),
+                std::time::Duration::from_secs(600),
+            );
+
+            store
+                .upsert_block(Arc::new(BLOCK_TWO.clone()))
+                .await
+                .expect("upsert_block failed");
+            store
+                .clone()
+                .attempt_chain_head_update(ANCESTOR_COUNT)
+                .await
+                .expect("attempt_chain_head_update failed");
+
+            assert_eq!(
+                Some(BLOCK_TWO.block_ptr()),
+                store.clone().chain_head_ptr().await.unwrap()
+            );
+        },
+    );
+}
+
 #[test]
 fn genesis_plus_one_with_sibling() {
     // Two valid blocks at the same height should give an error, but
